@@ -11,15 +11,18 @@ parse `station;temperature` rows and report `min/mean/max` per station.
 | `src/01-parse_measurements_async.py` | asyncio pipeline: reader thread + event-loop parser, bounded queue |
 | `src/02-parse_measurements_polars.py` | Polars CPU engine (`--engine streaming` or `in-memory`) |
 | `src/03-parse_measurements_polars_gpu.py` | Polars GPU engine (`cudf-polars`, CUDA) |
+| `src/04-parse_measurements_pandas.py` | pandas C parser + `groupby` (`--chunksize` for bounded memory) |
 
-All emit identical `name=min/mean/max` stdout (verified `00-` ≡ `02-` on a 2M-row subset).
+All emit identical `name=min/mean/max` stdout (`00-` ≡ `02-` on a 2M-row subset;
+`04-` byte-identical to `02-` on the full file).
 
 ## Benchmark
 
 Full `measurements.txt`: **13.8 GB, 1,000,000,000 rows, 413 stations**.
-32-vCPU Linux box, Polars 2.x streaming engine, warm page cache.
-`taskset` sets affinity; Polars sizes its thread pool to the available CPUs
-(`pl.thread_pool_size()`), so `taskset` also limits workers.
+AMD Ryzen 9 5950X: **16 physical cores / 32 SMT threads** (siblings
+`(0,16) … (15,31)`), single NUMA node. Polars 2.x streaming engine, warm page
+cache. `taskset` sets affinity; Polars sizes its thread pool to the available
+CPUs (`pl.thread_pool_size()`), so `taskset` also limits workers.
 
 ### End-to-end (`02-`, full file)
 
@@ -27,8 +30,9 @@ Full `measurements.txt`: **13.8 GB, 1,000,000,000 rows, 413 stations**.
 | --- | ---: | ---: | ---: | ---: |
 | default (≈25 threads) | 6.96 s | 3751 MiB | 2512% | 144 M rows/s |
 | `taskset -c 0,1` | 26.00 s | 408 MiB | 184% | 38 M rows/s |
-| `taskset -c 0` | 46.81 s | 271 MiB | 99% | 21 M rows/s |
-| 2× `taskset -c 0` / `-c 1` | 47.3–47.5 s each (group 47.45 s) | 269–270 MiB each | 99% each | 21 M rows/s each, 42 M/s total |
+| 1 core (`-c 0` … `-c 31`) | 46.5–50.3 s | 268–271 MiB | 99% | 20–22 M rows/s |
+| 2× 1 core, distinct physical cores (0, 8) | 48.7–49.0 s each (group 49.0 s) | 267–269 MiB each | 99% each | 20 M/s each, **41 M/s total** |
+| 2× 1 core, SMT siblings (0, 16) | 83.0 s each | 266–268 MiB each | 99% each | 12 M/s each, **24 M/s total** |
 
 Findings:
 
@@ -36,10 +40,56 @@ Findings:
 - **1 core:** 6.7× slower, **13.8× less memory**, and **3.7× less total CPU time**
   (46.8 s vs 174.9 s). At ~25 threads most extra cycles go to coordination and
   memory contention: throughput per core drops from ~21 M rows/s to ~6 M rows/s.
-- **Two independent 1-core processes** on distinct cores show **no contention**:
-  +1% wall and unchanged RSS versus one 1-core instance, while aggregate
-  throughput doubles (42 M rows/s). That slightly beats one 2-core Polars
-  process (38 M rows/s) for ~32% more total RAM (540 vs 408 MiB).
+- **Two 1-core processes on distinct physical cores** have no systematic
+  contention: per-instance wall varies ±5% (run-to-run), RSS is unchanged, and
+  aggregate throughput doubles to 41 M rows/s — slightly better than one 2-core
+  Polars process (38 M rows/s) for ~31% more total RAM (536 vs 408 MiB).
+- **Never pair SMT siblings for concurrent single-thread runs:** `(0, 16)`
+  makes each instance ~78% slower (83 s) and yields only 24 M rows/s total.
+
+### Choosing a core
+
+Single instance, full file:
+
+| pinned CPU | wall |
+| --- | ---: |
+| 0 | 46.48 s |
+| 8 | 50.25 s |
+| 16 (SMT sibling of 0) | 46.88 s |
+| 31 (SMT sibling of 15) | 48.97 s |
+
+Pinning to a higher-index core does **not** help: cpu0 was fastest and the other
+physical cores tested were 1–8% slower (single runs, ~1–2% run-to-run noise).
+With one NUMA node this is core-to-core boost / host-scheduling variation, not
+memory locality. RSS is identical (~270 MiB). The important topology rule is to
+spread concurrent instances across physical cores, not SMT siblings.
+
+### pandas vs single-core Polars
+
+pandas 3.1.2 / NumPy 2.5.5, full file, one core (`taskset -c 0` unless noted):
+
+| implementation | wall | peak RSS | throughput |
+| --- | ---: | ---: | ---: |
+| `00-` plain Python loop | ~8 min+ | — | — |
+| `04-` pandas, whole file | 123.5 s | 58,999 MiB (57.6 GiB) | 8.1 M rows/s |
+| `04-` pandas, whole file (unpinned) | 132.9 s | 58,998 MiB | 7.5 M rows/s |
+| `04-` pandas, `--chunksize 5000000` | 124.8 s | 467 MiB | 8.0 M rows/s |
+| `04-` pandas, chunked (unpinned) | 126.0 s | 467 MiB | 7.9 M rows/s |
+| `02-` Polars, streaming engine | **46.5 s** | **270 MiB** | **21.5 M rows/s** |
+
+Findings:
+
+- **`taskset` does not help pandas.** `read_csv` + `groupby` is already
+  single-threaded: at 100 M rows pinning changed wall time by <1% (12.21 s vs
+  12.29 s). The 7% gap on the full file (123.5 s pinned vs 132.9 s unpinned) is
+  noise / scheduling, not a reproducible win, and total CPU time is the same.
+- **Chunking is free and cuts memory 126×.** 5 M-row chunks run as fast as
+  loading all 1 B rows (124.8 s vs 123.5 s) with **467 MiB instead of 57.6 GiB**.
+  The whole-file path needs more RAM than many machines have; chunked is the only
+  sane pandas default at this scale.
+- **pandas ≈4× faster than `00-`, but ≈2.7× slower than one-core Polars** and
+  uses 1.7× its memory even when chunked; whole-file pandas uses ~218× the RSS.
+  Per-core throughput is 8 M rows/s vs Polars' 21.5 M rows/s.
 
 ### Memory is thread-bound, not data-bound
 
