@@ -1,0 +1,10 @@
+[project]
+name = "python-1brc"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "polars[gpu]>=2.1.0",
+    "tqdm>=4.70.1",
+]
