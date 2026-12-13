@@ -67,6 +67,40 @@ With one NUMA node this is core-to-core boost / host-scheduling variation, not
 memory locality. RSS is identical (~270 MiB). The important topology rule is to
 spread concurrent instances across physical cores, not SMT siblings.
 
+### Thread-pool tuning
+
+Polars sizes its global pool from the CPU affinity mask **at import**:
+`taskset -c 0` gives `pl.thread_pool_size() == 1` and a single OS thread, while
+`taskset -c 0,1` gives 2. There is no hidden second worker on one core, so
+forcing `POLARS_MAX_THREADS=1` changes nothing: 46.9–47.0 s, identical to the
+default (one 52.1 s run at 90% CPU was host interference, not config).
+
+Knobs measured on the 100 M-row subset, one core:
+
+| knob | wall |
+| --- | ---: |
+| default (1 thread, streaming engine) | 4.71–4.74 s |
+| `POLARS_MAX_THREADS=2` / `=4` on one core | 4.80 / 4.92 s |
+| `--engine in-memory` | 5.27–5.29 s |
+| streaming chunk 100 k … 5 M | 4.69–4.73 s |
+| `low_memory=True` | 4.78–4.83 s |
+| `encoding="utf8-lossy"` | 5.67 s |
+| `empty_string_is_null=False` | 4.71–4.73 s |
+| `null_values=[]` / `[""]` | 4.88 / 4.99 s |
+
+The current settings are already the optimum: one thread, streaming engine,
+default chunk size, `infer_schema=False`, `quote_char=None`. UTF-8 validation
+is cheaper than the lossy path, and extra threads only add contention.
+
+On two cores a little oversubscription does help fill stalls: **4 threads take
+25.2 s vs 25.8 s with 2** (CPU 184% → 193%), but at **615 vs 389 MiB** RSS and
+more total CPU (48.8 vs 47.5 s), so it is not a default.
+
+Caveat: because the pool is created at import, pin from outside
+(`taskset ... python`), not with `os.sched_setaffinity()` after `import polars`;
+the latter leaves 32 workers on one core (100 M: 5.4 s and 2.0 GiB vs 4.7 s and
+274 MiB).
+
 ### pandas vs single-core Polars
 
 pandas 3.1.2 / NumPy 2.5.5 / pyarrow 26.0.1, full file, one core
