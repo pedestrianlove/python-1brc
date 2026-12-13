@@ -12,9 +12,12 @@ parse `station;temperature` rows and report `min/mean/max` per station.
 | `src/02-parse_measurements_polars.py` | Polars CPU engine (`--engine streaming` or `in-memory`) |
 | `src/03-parse_measurements_polars_gpu.py` | Polars GPU engine (`cudf-polars`, CUDA) |
 | `src/04-parse_measurements_pandas.py` | pandas C parser + `groupby` (`--chunksize` for bounded memory) |
+| `src/05-parse_measurements_pandas_arrow.py` | pandas/pyarrow Arrow storage and reader (`--backend`, see below) |
 
 All emit identical `name=min/mean/max` stdout (`00-` ≡ `02-` on a 2M-row subset;
-`04-` byte-identical to `02-` on the full file).
+`04-` and every `05-` backend byte-identical to `02-` on the full file).
+`05-` backends: `pandas-numpy`, `pandas-python-strings`, `pandas-arrow`,
+`arrow-csv`, `arrow-table` (default `pandas-arrow`).
 
 ## Benchmark
 
@@ -66,30 +69,44 @@ spread concurrent instances across physical cores, not SMT siblings.
 
 ### pandas vs single-core Polars
 
-pandas 3.1.2 / NumPy 2.5.5, full file, one core (`taskset -c 0` unless noted):
+pandas 3.1.2 / NumPy 2.5.5 / pyarrow 26.0.1, full file, one core
+(`taskset -c 0`):
 
-| implementation | wall | peak RSS | throughput |
-| --- | ---: | ---: | ---: |
-| `00-` plain Python loop | ~8 min+ | — | — |
-| `04-` pandas, whole file | 123.5 s | 58,999 MiB (57.6 GiB) | 8.1 M rows/s |
-| `04-` pandas, whole file (unpinned) | 132.9 s | 58,998 MiB | 7.5 M rows/s |
-| `04-` pandas, `--chunksize 5000000` | 124.8 s | 467 MiB | 8.0 M rows/s |
-| `04-` pandas, chunked (unpinned) | 126.0 s | 467 MiB | 7.9 M rows/s |
-| `02-` Polars, streaming engine | **46.5 s** | **270 MiB** | **21.5 M rows/s** |
+| implementation | storage / reader | wall | peak RSS | throughput |
+| --- | --- | ---: | ---: | ---: |
+| `00-` plain Python loop | — | ~8 min+ | — | — |
+| `05-` `pandas-python-strings` | Python `str` + NumPy (pre-pyarrow `04-`) | 122.0 s | 59,034 MiB | 8.2 M rows/s |
+| `04-` pandas, current default | Arrow `str` + NumPy | 75.0 s | 66,620 MiB | 13.3 M rows/s |
+| `05-` `pandas-arrow`, whole file | Arrow `str` + Arrow `double` | 143.9 s | 72,461 MiB | 6.9 M rows/s |
+| `05-` `pandas-numpy`, 5 M chunks | Arrow `str` + NumPy | 76.0 s | 624 MiB | 13.2 M rows/s |
+| `05-` `pandas-arrow`, 5 M chunks | Arrow `str` + Arrow `double` | 76.2 s | 589 MiB | 13.1 M rows/s |
+| `05-` `arrow-csv`, 4 MiB blocks | Arrow reader + pandas `groupby` | 82.8 s | 412 MiB | 12.1 M rows/s |
+| `05-` `arrow-table`, 4 MiB blocks | Arrow reader + Arrow `group_by` | **67.3 s** | **402 MiB** | **14.9 M rows/s** |
+| `02-` Polars, streaming engine | Arrow binview | **46.5 s** | **270 MiB** | **21.5 M rows/s** |
 
 Findings:
 
+- **Arrow storage alone is worth ~1.6×.** The same pandas code and C parser
+  take 122 s with Python-string storage and 75 s once pandas 3 uses
+  Arrow-backed strings (its default when `pyarrow` is installed). A large part
+  of the old 2.6× gap was indeed representation.
+- **Polars is still 1.45–1.6× faster.** The pure-Arrow pipeline
+  (`arrow-table`) takes 67.3 s and the best chunked pandas+Arrow run 76.2 s;
+  Polars takes 46.5 s. So Arrow narrows the gap but does not close it, and
+  Polars also uses 2.2× less RSS than chunked pandas (270 vs 589 MiB).
+- **Whole-file `dtype_backend="pyarrow"` is a trap at 1 B rows:** reading takes
+  111.5 s vs 49.3 s with NumPy dtypes (group-by is comparable, 27.1 vs 24.4 s).
+  pandas converts block by block and scales badly. Chunking fixes it completely
+  (5 M rows: 76.2 s, 589 MiB), as does streaming `pyarrow.csv`.
+- **Chunking is free and cuts memory ~107×.** 5 M-row chunks match whole-file
+  speed (76.0–76.2 s vs 75.0 s) with **589–624 MiB instead of 66.6 GiB**, for
+  both NumPy and Arrow float storage. It is the sane pandas default at this
+  scale.
+- **Streaming Arrow is fast and compact:** 402–412 MiB, versus 65–72 GiB for
+  a whole-file pandas frame.
 - **`taskset` does not help pandas.** `read_csv` + `groupby` is already
   single-threaded: at 100 M rows pinning changed wall time by <1% (12.21 s vs
-  12.29 s). The 7% gap on the full file (123.5 s pinned vs 132.9 s unpinned) is
-  noise / scheduling, not a reproducible win, and total CPU time is the same.
-- **Chunking is free and cuts memory 126×.** 5 M-row chunks run as fast as
-  loading all 1 B rows (124.8 s vs 123.5 s) with **467 MiB instead of 57.6 GiB**.
-  The whole-file path needs more RAM than many machines have; chunked is the only
-  sane pandas default at this scale.
-- **pandas ≈4× faster than `00-`, but ≈2.7× slower than one-core Polars** and
-  uses 1.7× its memory even when chunked; whole-file pandas uses ~218× the RSS.
-  Per-core throughput is 8 M rows/s vs Polars' 21.5 M rows/s.
+  12.29 s). The old 7% full-file gap was noise, not a reproducible win.
 
 ### Memory is thread-bound, not data-bound
 
@@ -118,53 +135,54 @@ String decoding dominates; sort and Python-side work are noise. On 2 cores the
 shares shift (string ≈39%, temperature ≈32%, group-by ≈19%) because per-thread
 overheads no longer hide the other stages.
 
-## perf: where Polars' 2.6× comes from
+## perf: what Arrow does and does not fix
 
-Dedicated low-level comparison of `04-` pandas (chunked) vs `02-` Polars
-(streaming) on the full file, each pinned to core 0 (`taskset -c 0`), measured
-with `perf stat` and sampled with `perf record -F 199 -g`. Both ran at the same
-effective **~4.8 GHz**, so cycles map directly to time.
+Full file, each pinned to core 0, `perf stat` + `perf record -F 199 -g`. All
+three ran at the same effective **~4.78 GHz**, so cycles map directly to time.
+"Python str" is the old `04-` baseline from before `pyarrow` was installed;
+"Arrow table" is `05- --backend arrow-table`.
 
-| counter | pandas chunked | Polars streaming | ratio |
+| counter | pandas, Python str (`04-`, chunked) | Arrow table (`05-`) | Polars (`02-`) |
 | --- | ---: | ---: | ---: |
-| wall | 125.6 s | 47.6 s | 2.6× |
-| instructions | 1.67e12 | 7.70e11 | 2.2× |
-| cycles | 6.04e11 | 2.27e11 | 2.7× |
-| IPC | 2.76 | 3.39 | 1.23× |
-| branches | 3.99e11 | 1.16e11 | 3.4× |
-| branch misses | 3.30e9 | 1.05e9 | 3.1× |
-| L1D load misses | 16.5e9 | 5.24e9 | 3.1× |
-| cache misses | 1.84e9 | 0.43e9 | 4.3× |
-| page faults | 19.4 M | 0.76 M | 25× |
-| user / sys time | 104.1 / 21.6 s | 45.1 / 2.4 s | 2.3× / 8.9× |
+| wall | 125.6 s | 67.5 s | 46.9 s |
+| instructions | 1.67e12 | 9.70e11 | 7.69e11 |
+| cycles | 6.04e11 | 3.23e11 | 2.25e11 |
+| IPC | 2.76 | 3.00 | 3.42 |
+| branches | 3.99e11 | 1.75e11 | 1.16e11 |
+| branch misses | 3.30e9 | 3.12e9 | 1.05e9 |
+| L1D load misses | 16.5e9 | 4.16e9 | 5.19e9 |
+| cache misses | 1.84e9 | 0.56e9 | 0.45e9 |
+| page faults | 19.4 M | 63.7 M | 0.74 M |
+| user / sys time | 104.1 / 21.6 s | 65.4 / 2.3 s | 44.7 / 2.4 s |
 
-Where the cycles go (self-time, from `perf report`):
+Where the time goes (self-time shares from `perf report`, × wall):
 
-| phase | pandas | Polars |
-| --- | ---: | ---: |
-| CSV read + value construction | ~63 s (50%) | ~33 s (69%) |
-| group-by | ~26 s (21%) | ~8 s (17%) |
-| kernel / page-fault handling | ~21 s (17%) | ~2.4 s (5%) |
-| min/mean/max reduction | in group-by | ~3.3 s (7%) |
+| phase | pandas, Python str | Arrow table | Polars |
+| --- | ---: | ---: | ---: |
+| CSV parse + value construction | ~63 s | ~43 s | ~32 s |
+| hash group-by + reductions | ~26 s | ~15 s | ~11 s |
+| kernel + other | ~37 s | ~9 s | ~4 s |
 
 Findings:
 
-- **The win is mostly less work, not better IPC.** Polars executes 2.2× fewer
-  instructions and its IPC is only 1.23× better; ~4/5 of the speedup is simply
-  doing less per row (770 vs 1668 instructions/row).
-- **pandas boxes every field into Python objects.** Its 5 M-row chunk costs
-  313 MiB (47-byte `str` object + 8-byte pointer per station), and
-  `parsers`/`pandas_parser`/`lib`/`missing` own ~50% of cycles. Polars writes
-  `fast_float` values and 16-byte Arrow binary views, with short station names
-  stored inline, so it needs no per-row allocation.
-- **Group-by is ~3× cheaper in absolute terms** (≈26 s vs ≈8 s): pandas hashes
-  Python string objects again for every chunk (`hashtable` 16% + `groupby` 5% of
-  cycles); Polars runs one streaming `BinviewHashHotGrouper` over the binary
-  views (`HotGrouper` 15% + `HashKeys` 2% of a much smaller cycle budget).
-- **Chunking bounds RSS but does not reuse memory.** 200 chunks of ~313 MiB
-  each (≈63 GiB allocated in total, plus group-by temporaries) cause 19.4 M
-  minor page faults (≈76 GiB first-touched) and 21.6 s of kernel time — 17% of
-  pandas' runtime. Polars recycles buffers: 0.76 M faults and 2.4 s sys time.
+- **Arrow fixes the representation problem.** Instructions fall from 1.67e12 to
+  9.70e11 (1668 → 970 per row) and IPC rises from 2.76 to 3.00. The Python-string
+  path spent ~50% of cycles in parser/converter/missing-value libraries and
+  ~17% in the kernel; Arrow builds binary views directly. Its remaining hot
+  spots are `BlockParserImpl` (26%), `StringToFloat` (13%), the double/string
+  converters (18%) and UTF-8 validation (6%).
+- **Polars still does less work.** Against the Arrow pipeline it executes
+  1.26× fewer instructions with 1.14× better IPC → 1.44× fewer cycles. The
+  residual is the parser: on a 100 M-row subset `pyarrow.csv` alone takes 5.2 s,
+  more than Polars' 4.7 s end-to-end, and Arrow's `group_by` adds another 1.6 s.
+- **Group-by is no longer the differentiator.** Arrow's SwissTable + AVX2
+  hashing with grouped min/max consumes ~20% of its cycles versus ~24% for
+  Polars' `BinviewHashHotGrouper`. pandas' `groupby` on top of the Arrow reader
+  (`arrow-csv`) still adds ~15 s, but the Arrow kernel itself is competitive.
+- **Page faults are not the residual.** Arrow takes 63.7 M minor faults to
+  Polars' 0.74 M, yet both spend ~2.4 s in the kernel: recycling 4 MiB blocks
+  is cheap. The old chunked path's 21.6 s of sys time came from 200 fresh chunk
+  allocations and reads, not from the aggregation itself.
 
 Counters were multiplexed (~45% coverage) and are scaled estimates, but the
 instruction/cycle/IPC ratios match the wall-time gap.
@@ -175,6 +193,9 @@ instruction/cycle/IPC ratios match the wall-time gap.
   (cProfile alone shows `collect()` = 99.97% of runtime, as the work is in Rust).
 - `scripts/measure_memory.py` / `scripts/mem_probe.py` — peak RSS per query
   shape, default vs pinned, one fresh process per shape.
+- `05- --backend ...` — swap pandas storage (Python strings, Arrow strings,
+  Arrow floats) or the reader (`pandas` C parser vs `pyarrow.csv`) while keeping
+  identical output, to separate representation from execution engine.
 - `perf` comparison — run each implementation under
   `taskset -c 0 perf stat -e ...` and `taskset -c 0 perf record -F 199 -g`,
   then `perf report --stdio --no-children -g none --sort dso,symbol` for
