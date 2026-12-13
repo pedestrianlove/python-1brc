@@ -118,12 +118,67 @@ String decoding dominates; sort and Python-side work are noise. On 2 cores the
 shares shift (string ≈39%, temperature ≈32%, group-by ≈19%) because per-thread
 overheads no longer hide the other stages.
 
+## perf: where Polars' 2.6× comes from
+
+Dedicated low-level comparison of `04-` pandas (chunked) vs `02-` Polars
+(streaming) on the full file, each pinned to core 0 (`taskset -c 0`), measured
+with `perf stat` and sampled with `perf record -F 199 -g`. Both ran at the same
+effective **~4.8 GHz**, so cycles map directly to time.
+
+| counter | pandas chunked | Polars streaming | ratio |
+| --- | ---: | ---: | ---: |
+| wall | 125.6 s | 47.6 s | 2.6× |
+| instructions | 1.67e12 | 7.70e11 | 2.2× |
+| cycles | 6.04e11 | 2.27e11 | 2.7× |
+| IPC | 2.76 | 3.39 | 1.23× |
+| branches | 3.99e11 | 1.16e11 | 3.4× |
+| branch misses | 3.30e9 | 1.05e9 | 3.1× |
+| L1D load misses | 16.5e9 | 5.24e9 | 3.1× |
+| cache misses | 1.84e9 | 0.43e9 | 4.3× |
+| page faults | 19.4 M | 0.76 M | 25× |
+| user / sys time | 104.1 / 21.6 s | 45.1 / 2.4 s | 2.3× / 8.9× |
+
+Where the cycles go (self-time, from `perf report`):
+
+| phase | pandas | Polars |
+| --- | ---: | ---: |
+| CSV read + value construction | ~63 s (50%) | ~33 s (69%) |
+| group-by | ~26 s (21%) | ~8 s (17%) |
+| kernel / page-fault handling | ~21 s (17%) | ~2.4 s (5%) |
+| min/mean/max reduction | in group-by | ~3.3 s (7%) |
+
+Findings:
+
+- **The win is mostly less work, not better IPC.** Polars executes 2.2× fewer
+  instructions and its IPC is only 1.23× better; ~4/5 of the speedup is simply
+  doing less per row (770 vs 1668 instructions/row).
+- **pandas boxes every field into Python objects.** Its 5 M-row chunk costs
+  313 MiB (47-byte `str` object + 8-byte pointer per station), and
+  `parsers`/`pandas_parser`/`lib`/`missing` own ~50% of cycles. Polars writes
+  `fast_float` values and 16-byte Arrow binary views, with short station names
+  stored inline, so it needs no per-row allocation.
+- **Group-by is ~3× cheaper in absolute terms** (≈26 s vs ≈8 s): pandas hashes
+  Python string objects again for every chunk (`hashtable` 16% + `groupby` 5% of
+  cycles); Polars runs one streaming `BinviewHashHotGrouper` over the binary
+  views (`HotGrouper` 15% + `HashKeys` 2% of a much smaller cycle budget).
+- **Chunking bounds RSS but does not reuse memory.** 200 chunks of ~313 MiB
+  each (≈63 GiB allocated in total, plus group-by temporaries) cause 19.4 M
+  minor page faults (≈76 GiB first-touched) and 21.6 s of kernel time — 17% of
+  pandas' runtime. Polars recycles buffers: 0.76 M faults and 2.4 s sys time.
+
+Counters were multiplexed (~45% coverage) and are scaled estimates, but the
+instruction/cycle/IPC ratios match the wall-time gap.
+
 ## Profiling
 
 - `scripts/profile_cpu_polars.py` — cProfile plus per-section query probes
   (cProfile alone shows `collect()` = 99.97% of runtime, as the work is in Rust).
 - `scripts/measure_memory.py` / `scripts/mem_probe.py` — peak RSS per query
   shape, default vs pinned, one fresh process per shape.
+- `perf` comparison — run each implementation under
+  `taskset -c 0 perf stat -e ...` and `taskset -c 0 perf record -F 199 -g`,
+  then `perf report --stdio --no-children -g none --sort dso,symbol` for
+  per-library/per-symbol self time.
 
 Note: `systemd-run --user --scope -p AllowedCPUs=...` is a no-op in this
 environment because the `cpuset` controller is not delegated to the user
